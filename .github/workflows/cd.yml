@@ -1,0 +1,128 @@
+name: CD
+
+# The release pipeline: after every green CI run on main, decide whether the
+# merge carries a releasable commit (feat / fix / breaking). If it does, pick a
+# bump from the conventional commits since the last tag, commit the version
+# bump back with an annotated v* tag, and publish the tarball to GitHub
+# Packages (npm.pkg.github.com). Non-releasable merges (chore/ci/docs/etc.)
+# are skipped so trivial changes do not burn versions.
+#
+# Loop guard: the release commit carries [skip ci], so it never re-triggers
+# CI - and therefore never re-triggers this workflow. The plan job's gate also
+# ignores chore(release) commits as a second layer.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+concurrency:
+  group: cd-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    # Only a green CI on main. PR runs fall out at the head_branch check.
+    # The clauses are ordered so head_commit is only touched for push events,
+    # where it is always present.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      !startsWith(github.event.workflow_run.head_commit.message, 'chore(release)')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      level: ${{ steps.plan.outputs.level }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Read the exact tree CI passed, not wherever main moved to.
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0 # full history + tags for bump detection
+
+      - name: Decide whether to release
+        id: plan
+        run: |
+          last_tag=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
+          if [ -z "$last_tag" ]; then
+            # First release: publish the version package.json already claims,
+            # no bump. Later runs scan commits since that tag.
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "level=" >> "$GITHUB_OUTPUT"
+            echo "First release - publishing current version, no bump."
+            exit 0
+          fi
+
+          msgs=$(git log "$last_tag..HEAD" --pretty=%B)
+          level=""
+          if printf '%s' "$msgs" | grep -qE '^[a-z]+(\([^)]*\))?!:' || printf '%s' "$msgs" | grep -q 'BREAKING CHANGE'; then
+            level=major
+          elif printf '%s' "$msgs" | grep -qE '^feat(\([^)]*\))?!?:'; then
+            level=minor
+          elif printf '%s' "$msgs" | grep -qE '^fix(\([^)]*\))?!?:'; then
+            level=patch
+          fi
+
+          if [ -n "$level" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "level=$level" >> "$GITHUB_OUTPUT"
+          echo "Bump level: ${level:-none} since $last_tag"
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the release commit + tag
+      packages: write # publish to GitHub Packages
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Publish exactly the tree CI passed, not wherever main moved to.
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0 # full history + tags for bump detection
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Bump the version
+        id: bump
+        run: |
+          if [ -n "${{ needs.plan.outputs.level }}" ]; then
+            npm version "${{ needs.plan.outputs.level }}" --no-git-tag-version
+          fi
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version"
+
+      - name: Commit the bump and tag the release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          v="v${{ steps.bump.outputs.version }}"
+          git add package.json package-lock.json
+          if git diff --staged --quiet; then
+            echo "Version unchanged - tagging without a commit"
+          else
+            git commit -m "chore(release): $v [skip ci]"
+          fi
+          git tag -a "$v" -m "$v"
+          git push origin "HEAD:main"
+          git push origin "$v"
+
+      - name: Publish to GitHub Packages
+        run: |
+          # npm expands ${NODE_AUTH_TOKEN} from the environment at publish
+          # time - the literal token never touches disk or logs.
+          echo '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' > .npmrc
+          npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
