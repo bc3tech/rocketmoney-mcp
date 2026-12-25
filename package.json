@@ -1,11 +1,17 @@
 {
-  "name": "rocketmoney-mcp",
+  "name": "@bc3tech/rocketmoney-mcp",
   "version": "1.0.0",
   "description": "Model Context Protocol server for Rocket Money: read finances (accounts, transactions, spending, budgets, net worth, subscriptions, categories) and write transaction notes + categories.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
     "rocketmoney-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
