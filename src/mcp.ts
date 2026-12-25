@@ -4,9 +4,22 @@ import { RMAuthError } from "./rm/client.js";
 import * as rm from "./rm/client.js";
 import * as fmt from "./rm/format.js";
 import { sessionStatus } from "./rm/session.js";
+import { attemptLogin, autoLoginConfigured, totpConfigured } from "./rm/login.js";
 
-const AUTH_HINT =
-  "Rocket Money session is not active. Open this server's /auth page and paste a fresh `tb.auth0.sid` cookie from a logged-in app.rocketmoney.com browser tab.";
+/**
+ * The re-auth guidance shown when a call reports an inactive session. With
+ * automated login configured the server re-logs-in by itself (the tool wrapper
+ * below kicks a run off the moment a call hits a dead session), so the hint
+ * says "wait and retry" instead of sending the user to paste a cookie.
+ */
+function authHint(): string {
+  if (autoLoginConfigured()) {
+    return totpConfigured()
+      ? "Rocket Money session is not active. Automated login is enabled and MFA is unattended (TOTP): a re-login was just kicked off - wait a minute and retry. The /auth page shows the last run's result."
+      : "Rocket Money session is not active. Automated login is enabled; a cold login may pause for an MFA code at /auth. A re-login was just kicked off - wait and retry.";
+  }
+  return "Rocket Money session is not active. Open this server's /auth page and paste a fresh `tb.auth0.sid` cookie from a logged-in app.rocketmoney.com browser tab.";
+}
 
 /** With ROCKETMONEY_READ_ONLY=1 the write tools are never registered, so a client cannot reach them. */
 export const READ_ONLY = /^(1|true|yes)$/i.test(process.env.ROCKETMONEY_READ_ONLY ?? "");
@@ -18,7 +31,13 @@ function tool<T>(fn: (args: T) => Promise<unknown>) {
       const result = await fn(args);
       return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
     } catch (err) {
-      const msg = err instanceof RMAuthError ? `${AUTH_HINT}\n\n(${err.message})` : String(err);
+      // A dead session with automated login configured: kick a re-login off
+      // right here (deduped + rate-limited inside attemptLogin, so fire-and-
+      // forget is safe) instead of only telling the user to paste a cookie.
+      if (err instanceof RMAuthError && autoLoginConfigured()) {
+        void attemptLogin("tool call hit a dead session");
+      }
+      const msg = err instanceof RMAuthError ? `${authHint()}\n\n(${err.message})` : String(err);
       return { content: [{ type: "text" as const, text: msg }], isError: true };
     }
   };
@@ -75,7 +94,7 @@ export function buildServer(): McpServer {
     },
     tool(async () => {
       const local = sessionStatus();
-      if (local.status !== "live") return { ...local, authenticated: false, readOnly: READ_ONLY, hint: AUTH_HINT };
+      if (local.status !== "live") return { ...local, authenticated: false, readOnly: READ_ONLY, hint: authHint() };
       // Confirm liveness against RM (also rotates the cookie).
       const viewerId = await rm.authenticationCheck();
       return { ...local, authenticated: Boolean(viewerId), readOnly: READ_ONLY };

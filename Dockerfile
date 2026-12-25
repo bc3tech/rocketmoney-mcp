@@ -1,5 +1,8 @@
 # Rocket Money MCP server. Set ROCKETMONEY_READ_ONLY=1 to leave the write tools
 # unregistered.
+# Credentials-only auto-login: ROCKETMONEY_AUTO_LOGIN=1 + ROCKETMONEY_EMAIL +
+# ROCKETMONEY_PASSWORD + ROCKETMONEY_TOTP_SECRET (see README "How auth works").
+# The TOTP secret rides in env, not the state volume.
 # Usable standalone (own Fly app) OR built as a submodule inside mcp-gateway.
 # ---- build ----
 FROM node:22-slim AS build

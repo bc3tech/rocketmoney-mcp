@@ -19,7 +19,7 @@ app.get("/", renderAuthPage);
 app.get("/auth", renderAuthPage);
 app.post("/auth/submit", submitAuth);
 app.post("/auth/login", triggerLogin); // trigger headless auto-login
-app.post("/auth/otp", postOtp); // feed an SMS code to a parked login run
+app.post("/auth/otp", postOtp); // feed an MFA code to a parked login run
 app.post("/auth/sms", smsWebhook); // phone SMS-forwarder posts the RM code here (shared-secret guarded)
 // ── JSON API for the browser extension ─────────────────────────────
 // CORS is permissive: the extension service worker with host_permissions does
@@ -78,8 +78,10 @@ app.delete("/mcp", methodNotAllowed);
 const KEEPALIVE_MS = Number(process.env.ROCKETMONEY_KEEPALIVE_MS ?? 2 * 60 * 60 * 1000); // 2h
 async function keepalive() {
     // Dead/missing session: fall back to a headless re-login (rate-limited + backed
-    // off inside attemptLogin, so this can safely run every keepalive tick). A cold
-    // login may park on the SMS challenge - the user finishes it from /auth.
+    // off inside attemptLogin, so this can safely run every keepalive tick). With
+    // ROCKETMONEY_TOTP_SECRET set the cold login completes unattended (Auth0's TOTP
+    // challenge, hugin-2 #20/#22); without it the run may park on the MFA challenge
+    // and the user finishes it from /auth.
     if (sessionStatus().status !== "live") {
         if (autoLoginConfigured()) {
             const r = await attemptLogin("keepalive: session not live");

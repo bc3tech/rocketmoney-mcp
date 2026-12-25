@@ -4,11 +4,12 @@ import { addExtra } from "puppeteer-extra";
 import Stealth from "puppeteer-extra-plugin-stealth";
 import vanilla from "rebrowser-puppeteer-core";
 import { seedSession, sessionStatus } from "./session.js";
+import { currentTotpCode, parseTotpSecret } from "./totp.js";
 // Auth0/Cloudflare bot-detection flags plain headless Chromium (the CDP
 // Runtime.enable leak + navigator.webdriver + headless signals). rebrowser-
 // puppeteer-core patches the CDP leak; the stealth plugin patches the fingerprint;
 // and we launch HEADFUL (headless is itself the tell - verified: headless is
-// blocked, headful reaches the SMS screen). On Fly the process runs under Xvfb so
+// blocked, headful reaches the MFA screen). On Fly the process runs under Xvfb so
 // "headful" works without a real display.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const puppeteer = addExtra(vanilla);
@@ -21,17 +22,47 @@ puppeteer.use(Stealth());
 // for when the session has fully died: it drives Auth0's login form in a headless
 // Chromium and seeds a fresh `tb.auth0.sid` back into the same jar.
 //
-// Hard-won constraints from reverse-engineering the flow:
-//   * MFA (SMS) fires only on a COLD login from an UNRECOGNIZED device. We keep a
-//     PERSISTENT Chromium profile on the Fly volume so, once seeded, Auth0
-//     recognizes the device and silently renews (prompt=none) with no SMS.
+// Hard-won constraints — the hugin-2 RM spike chain (git.bc3.tech/bc3tech/
+// hugin-2 #20, #22 + phase3a evidence 2026-12-22) and the #165 harness runs
+// (2026-12-24):
+//   * The login is Auth0's hosted form on `auth.rocketaccount.com`: email +
+//     password, no CAPTCHA on load, no device wall, no bot detection on a
+//     fresh residential-IP Chromium (#22 gate 5).
+//   * MFA is an Auth0 OTP challenge (`/u/mfa-otp-challenge`) fed by an
+//     AUTHENTICATOR-APP TOTP — not an SMS text (#20, #22 gate 5). With
+//     ROCKETMONEY_TOTP_SECRET set, this server computes the code itself
+//     (RFC 6238, see totp.ts) and the whole login runs unattended — the
+//     hugin-2 harness proved the flow end to end in ~18s with zero owner
+//     input (#22 gate 6). Without a secret, the run parks and waits for a
+//     code from /auth (manual entry or the SMS-forwarder webhook) — the
+//     old fallback, kept for accounts whose MFA we cannot automate.
+//   * Auth0 can RESUME STRAIGHT AT MFA when a prior attempt already passed
+//     the password step (#165 run): skip the fill steps whenever the bounce
+//     lands on an MFA path — probing for the email form first would burn the
+//     run on "no login form".
+//   * The MFA page HYDRATES AFTER the challenge path appears (#165 run):
+//     poll for the code field, never probe it once.
+//   * A transient anti-abuse wall ("Unfortunately, we detected something
+//     unusual...") can appear on the login host after repeated logins from
+//     one environment (#165 run). It is NOT a CAPTCHA and NOT a credentials
+//     problem: the exponential backoff below is the cooldown, and one
+//     bounded retry clears it. Escalate only if it persists across retries.
+//   * We keep a PERSISTENT Chromium profile on the volume so, once seeded,
+//     Auth0 recognizes the device and silently renews (prompt=none) with no
+//     MFA at all. The profile also holds the app-origin IndexedDB that is
+//     half of the login-state chain — cookie + IndexedDB + auth-origin
+//     silent renew (#32/#33 teardown): clearing cookies alone re-issues the
+//     session, and "logged out" must be verified by content, not hostname.
 //   * Auth0 Attack Protection blocks high-velocity auth from one IP. So this is
 //     rate-limited with exponential backoff and only ever runs on a dead session.
 //   * The persistent profile must be seeded from the SAME egress IP it will run
-//     on (here: Fly), or Auth0 treats the IP change as suspicious. The one-time
-//     SMS seed therefore happens on Fly, with the code fed in via /auth.
+//     on (here: Fly), or Auth0 treats the IP change as suspicious.
 const EMAIL = () => process.env.ROCKETMONEY_EMAIL ?? "";
 const PASSWORD = () => process.env.ROCKETMONEY_PASSWORD ?? "";
+// The MFA secret from the RM enrollment QR (profile → Security → Multi-Factor
+// Authentication → Authenticator App). Bare base32 or a whole otpauth:// URI —
+// parseTotpSecret takes either. Set it and MFA needs no human.
+const TOTP_SECRET = () => process.env.ROCKETMONEY_TOTP_SECRET ?? "";
 const CHROMIUM = () => process.env.CHROMIUM_PATH ?? "/usr/bin/chromium";
 // Optional SOCKS5/HTTP proxy for Chromium's egress. Auth0 attack-protection
 // hard-blocks datacenter IPs, so on Fly we route the login browser through a
@@ -46,6 +77,50 @@ const APP_URL = "https://app.rocketmoney.com/";
 export function autoLoginConfigured() {
     return process.env.ROCKETMONEY_AUTO_LOGIN === "1" && !!EMAIL() && !!PASSWORD();
 }
+/** True when a TOTP secret is set — MFA then needs no human at all. */
+export function totpConfigured() {
+    return !!TOTP_SECRET().trim();
+}
+// The Auth0 hosted-login host (spike-observed 2026-12-22, hugin-2 #22): the
+// public client id NNg96vKQwwVfQEotsYS2i7zNm7rHJ8B rides in every login URL.
+// Landing here with no sid means the saved session did not hold.
+export const LOGIN_HOST_MARKER = "auth.rocketaccount.com";
+// The MFA challenge path on the Auth0 host. Observed shapes:
+// `/u/mfa-otp-challenge` (authenticator-app TOTP — what RM's tenant issues
+// today) and `mfa-sms-challenge` (an earlier observation). One broad match
+// covers both; the TOTP/manual split is decided by whether a secret is
+// configured.
+export function isMfaChallenge(url) {
+    return /mfa/i.test(url);
+}
+// The identifier field of Auth0's universal prompt (RM's tenant shows email +
+// password on one "Welcome back" form; identifier-first tenants split them).
+const EMAIL_SELECTORS = [
+    "input[name='username']",
+    "input[type='email']",
+    "input#username",
+    "input[autocomplete='username']",
+];
+// The MFA code field on the Auth0 Universal Prompt. The challenge page
+// HYDRATES AFTER the path appears (hugin-2 #165 run), so every lookup is a
+// poll, never a one-shot probe.
+const MFA_CODE_SELECTORS = [
+    "input[name='mfa-code']",
+    "input#mfa-code",
+    "input[autocomplete='one-time-code']",
+    "input[name='code']",
+    "input#code",
+    "input[inputmode='numeric']",
+    "input[type='text']",
+];
+// Auth0's transient anti-abuse wall (hugin-2 #165 run, 2026-12-24): repeated
+// logins from one environment can trigger "Unfortunately, we detected
+// something unusual...". Not a CAPTCHA, not a credentials problem — the
+// caller's backoff is the cooldown and one bounded retry clears it.
+const ANTI_ABUSE_RE = /detected something unusual/i;
+// Auth0's wrong-credentials message on the universal prompt. Retrying a bad
+// password only feeds attack protection, so name it and stop.
+const BAD_CREDS_RE = /wrong email or password/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let pendingOtp = null;
 // A code can arrive (via the SMS webhook) a moment BEFORE the run parks, or after.
@@ -54,12 +129,12 @@ let pendingOtp = null;
 // on arm. TTL keeps a stale code from satisfying a much-later run.
 let bufferedCode = null;
 const OTP_BUFFER_TTL = 120_000;
-/** True while a login run is blocked waiting for the user to submit an SMS code. */
+/** True while a login run is blocked waiting for the user to submit an MFA code. */
 export function otpPending() {
     return pendingOtp !== null;
 }
 /**
- * Provide an SMS code (from the /auth box or the SMS webhook). Resolves a parked
+ * Provide an MFA code (from the /auth box or the SMS webhook). Resolves a parked
  * waiter if there is one; otherwise buffers it (TTL) so a code that races ahead of
  * the park still gets used. Returns { consumed } = whether a waiter took it now.
  */
@@ -204,6 +279,16 @@ async function readSession(page) {
         return { sid: null, header: "" }; // navigating; try again next tick
     }
 }
+/** Best-effort visible page text ("" mid-navigation). Used to tell Auth0's
+ *  anti-abuse wall and wrong-credentials states apart from a slow render. */
+async function pageText(page) {
+    try {
+        return await page.$eval("body", (el) => el.innerText ?? "");
+    }
+    catch {
+        return "";
+    }
+}
 // ── The login run ──────────────────────────────────────────────────
 async function doLogin(reason) {
     const profile = PROFILE_DIR();
@@ -282,50 +367,112 @@ async function doLogin(reason) {
                 return { ok: true };
             }
         }
-        // Path 2: a login form is present -> fill identifier-first Auth0 flow.
+        // Path 2: what did the bounce land on? Auth0's redirect chain can resume
+        // the transaction STRAIGHT AT MFA when a prior attempt already passed the
+        // password step (hugin-2 #165 run learning) — so probe for the MFA path
+        // first and skip the fill steps entirely when it is already there.
+        // Otherwise fill the identifier-first Auth0 login form.
         // Generous: every hop here is proxied through the home SOCKS exit, so Auth0's
         // JS can take far longer to render its inputs than on a direct link. A 12s
         // wait raced the render and reported "no login form" while the page was still
         // painting (the failure screenshot showed a fully-rendered form).
-        const emailEl = await firstVisible(page, ["input[name='username']", "input[type='email']", "input#username", "input[autocomplete='username']"], 45000);
-        if (!emailEl) {
-            await snapshot(page, "noform");
-            return { ok: false, error: "no session and no login form (possible attack-protection block; see noform.png)" };
+        let emailEl = null;
+        if (!isMfaChallenge(page.url())) {
+            emailEl = await firstVisible(page, EMAIL_SELECTORS, 45000);
+            // The wait may have ended on a late MFA redirect (the chain through the
+            // proxy is slow): re-check the URL before declaring failure.
+            if (!emailEl && !isMfaChallenge(page.url())) {
+                // Read the page before blaming attack protection: Auth0's transient
+                // anti-abuse wall and its wrong-credentials error are both real states
+                // that need different responses (backoff retry vs. fix the creds).
+                const text = await pageText(page);
+                await snapshot(page, "noform");
+                const onLoginHost = page.url().includes(LOGIN_HOST_MARKER);
+                if (ANTI_ABUSE_RE.test(text)) {
+                    return {
+                        ok: false,
+                        error: "Auth0 anti-abuse wall (transient; NOT a credentials problem - the backoff retry clears it; see noform.png)",
+                    };
+                }
+                if (BAD_CREDS_RE.test(text)) {
+                    return {
+                        ok: false,
+                        error: "Auth0 rejected the credentials (wrong email or password). Fix ROCKETMONEY_EMAIL/ROCKETMONEY_PASSWORD - retrying only feeds attack protection.",
+                    };
+                }
+                return {
+                    ok: false,
+                    error: `no session and no login form${onLoginHost ? ` (on the Auth0 login host ${LOGIN_HOST_MARKER})` : ""} (possible attack-protection block; see noform.png)`,
+                };
+            }
         }
-        await emailEl.click({ count: 3 });
-        await emailEl.type(EMAIL(), { delay: 30 });
-        let pwEl = await firstVisible(page, ["input[type='password']", "input#password"], 4000);
-        if (!pwEl) {
-            const cont = await firstVisible(page, ["button[type='submit']", "button[name='action']"]);
-            if (cont)
-                await cont.click();
-            else
-                await emailEl.press("Enter");
-            await sleep(2500);
-            pwEl = await firstVisible(page, ["input[type='password']", "input#password"], 30000);
+        if (emailEl) {
+            await emailEl.click({ count: 3 });
+            await emailEl.type(EMAIL(), { delay: 30 });
+            let pwEl = await firstVisible(page, ["input[type='password']", "input#password"], 4000);
+            if (!pwEl) {
+                const cont = await firstVisible(page, ["button[type='submit']", "button[name='action']"]);
+                if (cont)
+                    await cont.click();
+                else
+                    await emailEl.press("Enter");
+                await sleep(2500);
+                pwEl = await firstVisible(page, ["input[type='password']", "input#password"], 30000);
+            }
+            if (!pwEl) {
+                await snapshot(page, "nopassword");
+                return { ok: false, error: "password field never appeared" };
+            }
+            await pwEl.click({ count: 3 });
+            await pwEl.type(PASSWORD(), { delay: 30 });
+            const submit = await firstVisible(page, ["button[type='submit']", "button[name='action']", "input[type='submit']"]);
+            if (!submit)
+                return { ok: false, error: "no submit button after password" };
+            await submit.click();
+            console.log("[auto-login] credentials submitted");
         }
-        if (!pwEl) {
-            await snapshot(page, "nopassword");
-            return { ok: false, error: "password field never appeared" };
+        // Validate the TOTP secret ONCE up front: a malformed secret must fail
+        // fast with a clear message, not spin the poll loop until timeout.
+        let totpSecret = null;
+        if (totpConfigured()) {
+            try {
+                totpSecret = parseTotpSecret(TOTP_SECRET());
+            }
+            catch (e) {
+                return {
+                    ok: false,
+                    error: `ROCKETMONEY_TOTP_SECRET is malformed (${e.message}). Paste the bare base32 secret or the whole otpauth:// URI from the RM enrollment QR.`,
+                };
+            }
         }
-        await pwEl.click({ count: 3 });
-        await pwEl.type(PASSWORD(), { delay: 30 });
-        const submit = await firstVisible(page, ["button[type='submit']", "button[name='action']", "input[type='submit']"]);
-        if (!submit)
-            return { ok: false, error: "no submit button after password" };
-        await submit.click();
-        console.log("[auto-login] credentials submitted");
-        // Path 3: watch for either success, or an SMS challenge we must satisfy.
+        // Path 3: watch for success, or an MFA challenge we must satisfy.
         //
-        // The OTP wait is ARMED but never awaited inline: the loop must keep polling
-        // the page the whole time. A session can appear while an OTP is outstanding -
-        // MFA satisfied out-of-band (someone types the code into the window, a push
-        // approval lands, or Auth0 declines to challenge). Awaiting the OTP inline
-        // blinded this loop, so a completed login sat unnoticed until timeout.
+        // Two MFA shapes (hugin-2 #20/#22): with a TOTP secret the challenge is an
+        // authenticator-app OTP the server computes itself (auto-fill, no human —
+        // the #22 gate-6 shape: ~18s end to end, zero owner input). Without one,
+        // the run parks and waits for a code from /auth (manual entry or the
+        // SMS-forwarder webhook) — the old fallback.
+        //
+        // The manual OTP wait is ARMED but never awaited inline: the loop must keep
+        // polling the page the whole time. A session can appear while an OTP is
+        // outstanding - MFA satisfied out-of-band (someone types the code into the
+        // window, a push approval lands, or Auth0 declines to challenge). Awaiting
+        // the OTP inline blinded this loop, so a completed login sat unnoticed
+        // until timeout.
         const overall = Date.now() + 5 * 60 * 1000; // generous: covers one OTP round-trip
         let otpArmed = false;
         let otpSubmitted = false;
         let inboundCode = null;
+        // TOTP auto-fill pacing. The code rotates every 30s, so a submission made
+        // near a window boundary can land on the wrong one: resubmit with a fresh
+        // code once the window has turned. Bounded — a wrong secret or a persistent
+        // reject must not loop forever (attack protection punishes velocity).
+        let totpSubmittedAt = 0;
+        let totpAttempts = 0;
+        let onMfaSince = 0;
+        const TOTP_MAX_ATTEMPTS = 3;
+        const TOTP_RESUBMIT_AFTER_MS = 35_000;
+        const MFA_FIELD_HYDRATION_BUDGET_MS = 90_000;
         while (Date.now() < overall) {
             await sleep(1500);
             // Bail immediately if the browser/tab died - don't spin on a dead page.
@@ -341,13 +488,48 @@ async function doLogin(reason) {
                 const s = await readSession(page);
                 if (s.sid) {
                     seedSession(s.header);
-                    console.log(`[auto-login] success${otpArmed ? " (MFA satisfied)" : ""}`);
+                    console.log(`[auto-login] success${totpAttempts > 0 || otpArmed ? " (MFA satisfied)" : ""}`);
                     return { ok: true };
                 }
-                // Arm the OTP waiter once, without blocking this loop.
-                if (/mfa-sms-challenge|mfa/.test(page.url()) && !otpArmed) {
+                const onMfa = isMfaChallenge(page.url());
+                if (onMfa && onMfaSince === 0)
+                    onMfaSince = Date.now();
+                // TOTP auto-fill: the challenge page HYDRATES AFTER the path appears
+                // (hugin-2 #165 run), so poll for the field instead of probing once.
+                // Compute the code at submit time — it rotates every 30s. Never log
+                // the code or the secret (hygiene).
+                if (onMfa && totpSecret) {
+                    const fresh = totpSubmittedAt === 0 || Date.now() - totpSubmittedAt > TOTP_RESUBMIT_AFTER_MS;
+                    if (fresh && totpAttempts < TOTP_MAX_ATTEMPTS) {
+                        const codeEl = await firstVisible(page, MFA_CODE_SELECTORS, 20_000);
+                        if (codeEl) {
+                            const code = currentTotpCode(totpSecret);
+                            await codeEl.click({ count: 3 });
+                            await codeEl.type(code, { delay: 40 });
+                            const verify = await firstVisible(page, ["button[type='submit']", "button[name='action']"], 5000);
+                            if (verify)
+                                await verify.click();
+                            totpSubmittedAt = Date.now();
+                            totpAttempts += 1;
+                            console.log(`[auto-login] TOTP code submitted (attempt ${totpAttempts}/${TOTP_MAX_ATTEMPTS})`);
+                        }
+                        else if (Date.now() - onMfaSince > MFA_FIELD_HYDRATION_BUDGET_MS) {
+                            await snapshot(page, "mfa-no-field");
+                            return {
+                                ok: false,
+                                error: "MFA challenge path appeared but the code field never hydrated (see mfa-no-field.png)",
+                            };
+                        }
+                    }
+                    // Keep polling for the session every tick; the gate above paces
+                    // the resubmits. The session check runs first on every tick.
+                    continue;
+                }
+                // No TOTP secret: manual fallback. Arm the OTP waiter once, without
+                // blocking this loop.
+                if (onMfa && !otpArmed) {
                     otpArmed = true;
-                    console.log("[auto-login] SMS challenge - waiting for code via /auth or SMS webhook");
+                    console.log("[auto-login] MFA challenge, no TOTP secret configured - waiting for a code via /auth or the SMS webhook");
                     void waitForOtp(4 * 60 * 1000).then((c) => {
                         inboundCode = c;
                     });
@@ -356,13 +538,7 @@ async function doLogin(reason) {
                 if (inboundCode && !otpSubmitted) {
                     const code = inboundCode;
                     inboundCode = null;
-                    const codeEl = await firstVisible(page, [
-                        "input[name='code']",
-                        "input#code",
-                        "input[autocomplete='one-time-code']",
-                        "input[inputmode='numeric']",
-                        "input[type='text']",
-                    ]);
+                    const codeEl = await firstVisible(page, MFA_CODE_SELECTORS);
                     if (codeEl) {
                         await codeEl.click({ count: 3 });
                         await codeEl.type(code, { delay: 40 });
@@ -370,7 +546,7 @@ async function doLogin(reason) {
                         if (verify)
                             await verify.click();
                         otpSubmitted = true;
-                        console.log("[auto-login] SMS code submitted");
+                        console.log("[auto-login] MFA code submitted");
                     }
                     else {
                         // Page already moved on (e.g. MFA completed another way) - keep polling
@@ -383,13 +559,15 @@ async function doLogin(reason) {
                 console.warn(`[auto-login] transient (navigating): ${e.message}`);
             }
         }
-        await snapshot(page, otpArmed ? "mfa-timeout" : "timeout");
+        await snapshot(page, otpArmed || totpAttempts > 0 ? "mfa-timeout" : "timeout");
         return {
             ok: false,
             needsOtp: otpArmed && !otpSubmitted,
-            error: otpArmed
-                ? "reached the SMS challenge but no session appeared (code not supplied in time?)"
-                : "timed out without a session cookie",
+            error: totpAttempts > 0
+                ? `reached the MFA challenge and submitted ${totpAttempts} TOTP code(s) but no session appeared (wrong secret? clock skew? anti-abuse wall?)`
+                : otpArmed
+                    ? "reached the MFA challenge but no session appeared (code not supplied in time?)"
+                    : "timed out without a session cookie",
         };
     }
     finally {
@@ -414,6 +592,7 @@ async function snapshot(page, tag) {
 export function loginState() {
     return {
         configured: autoLoginConfigured(),
+        totpConfigured: totpConfigured(),
         inFlight: inFlight !== null,
         otpPending: otpPending(),
         cooldownMs: loginCooldownMs(),

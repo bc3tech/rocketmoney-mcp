@@ -47,16 +47,18 @@ function statusBlock(): string {
 
 /**
  * Auto-login controls. Only rendered when ROCKETMONEY_AUTO_LOGIN is configured.
- * Shows a "Log in now" button, and - while a run is parked on the SMS step - an
- * OTP box to feed the texted code back to the waiting headless browser.
+ * Shows a "Log in now" button. With ROCKETMONEY_TOTP_SECRET set, MFA is
+ * automatic (the server computes the TOTP code) and no code box ever appears;
+ * without it, a run parked on the MFA challenge shows a box to feed the code
+ * back to the waiting headless browser.
  */
 function autoLoginBlock(): string {
   const st = loginState();
   if (!st.configured) return "";
-  if (st.otpPending) {
+  if (st.otpPending && !st.totpConfigured) {
     return `<div class="status">
-  <b>Enter the SMS code</b> - Rocket Money texted a verification code. Type it here to
-  finish the automated login.
+  <b>Enter the MFA code</b> - Rocket Money challenged the automated login. Type the
+  code from your authenticator app here to finish the login.
   <form method="post" action="/auth/otp" style="margin-top:10px">
     <input name="code" inputmode="numeric" autocomplete="one-time-code" autofocus
            style="font:15px monospace;padding:8px;border-radius:8px;border:1px solid rgba(128,128,128,.4)">
@@ -74,9 +76,12 @@ function autoLoginBlock(): string {
         lr.ok ? '<span class="ok">succeeded</span>' : `<span class="bad">failed</span> - ${lr.error ?? "?"}`
       }</div>`
     : "";
+  const mfa = st.totpConfigured
+    ? "MFA is automatic: the server computes the TOTP code from ROCKETMONEY_TOTP_SECRET, so a cold login needs no code from you."
+    : "No ROCKETMONEY_TOTP_SECRET is set, so a cold login may pause and ask for an MFA code here (the box appears when it does).";
   return `<div class="status">
   <b>Automated login</b> is enabled${busy}. It drives a headless browser to refresh the
-  session when it dies${cool}.${last}
+  session when it dies${cool}. ${mfa}${last}
   <form method="post" action="/auth/login" style="margin-top:10px">
     <button type="submit"${st.inFlight ? " disabled" : ""}>Log in now</button>
   </form>
@@ -90,8 +95,10 @@ export function renderAuthPage(_req: Request, res: Response): void {
 ${statusBlock()}
 ${autoLoginBlock()}
 <p>Rocket Money has no third-party login, so this connector reuses your own web
-session. Grab the cookie and paste it here - it stays on your gateway machine and
-is never sent anywhere but Rocket Money's API.</p>
+session. If automated login above is enabled, pasting a cookie is only a bootstrap
+or fallback - the server re-logs-in by itself. Otherwise, grab the cookie and paste
+it here - it stays on your gateway machine and is never sent anywhere but Rocket
+Money's API.</p>
 <ol>
   <li>Open <a href="https://app.rocketmoney.com" target="_blank" rel="noopener">app.rocketmoney.com</a> and make sure you're logged in.</li>
   <li>Open DevTools (&#8984;&#8997;I) &rarr; <b>Application</b> &rarr; <b>Cookies</b> &rarr; <code>https://app.rocketmoney.com</code>.</li>
@@ -149,9 +156,9 @@ export function ingestAuth(req: Request, res: Response): void {
 
 /**
  * POST /auth/login -> kick off a headless auto-login (bypasses the cooldown).
- * We don't await the whole run (it may block on an SMS code); we give it a beat
- * to reach a decision point, then re-render /auth (which shows the OTP box if the
- * run parked on the SMS challenge).
+ * We don't await the whole run (without a TOTP secret it may block on an MFA
+ * code); we give it a beat to reach a decision point, then re-render /auth
+ * (which shows the code box if the run parked on the MFA challenge).
  */
 export async function triggerLogin(_req: Request, res: Response): Promise<void> {
   void attemptLogin("manual /auth trigger", true);
@@ -162,7 +169,7 @@ export async function triggerLogin(_req: Request, res: Response): Promise<void> 
   res.redirect(303, "/auth");
 }
 
-/** POST /auth/otp {code} -> feed the SMS code to the parked login run. */
+/** POST /auth/otp {code} -> feed the MFA code to the parked login run. */
 export function postOtp(req: Request, res: Response): void {
   const code = String((req.body as { code?: string })?.code ?? "").trim();
   if (!code) {
